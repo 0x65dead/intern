@@ -64,6 +64,14 @@ import {
 } from "./wizard";
 
 import { writeOut, writeErr } from "../util/out";
+import {
+  AlphaDropType,
+  alertSchedule,
+  evaluateReadiness,
+  fetchAlphaDrops,
+  rankAlphaDrops,
+} from "../core/alpha";
+import { formatInTimezone } from "../bot/ui";
 const VERSION = "1.0.0";
 
 /** Ctrl+C must never leave a run half-fired without saying so. */
@@ -123,6 +131,8 @@ async function main(): Promise<void> {
       return cmdAllowlist(args, defaults, controller.signal);
     case "mint":
       return cmdMint(args, defaults, controller.signal);
+    case "alpha":
+      return cmdAlpha(args, defaults);
     case "bot":
       return cmdBot();
     default:
@@ -237,6 +247,127 @@ function cmdInit(): void {
   );
   writeOut(info("Add .env to .gitignore before committing anything.\n"));
 }
+
+// ── alpha ────────────────────────────────────────────────────────────────────
+
+/**
+ * Alpha Radar: early discovery + readiness. Read-only — it never prepares,
+ * arms or signs. The score ranks attention by transparent rules with reasons;
+ * it is not financial advice and not guaranteed alpha.
+ */
+async function cmdAlpha(
+  args: CliArgs,
+  defaults: ReturnType<typeof readDefaults>,
+): Promise<void> {
+  const typeArg = (args.target ?? "").trim().toLowerCase();
+  const types: AlphaDropType[] =
+    typeArg === ""
+      ? ["upcoming", "featured"]
+      : typeArg === "upcoming" || typeArg === "featured" || typeArg === "recently_minted"
+        ? [typeArg]
+        : (() => {
+            throw new ArgError(
+              `alpha type must be upcoming, featured or recently_minted (got "${args.target}").`,
+            );
+          })();
+  if (!defaults.openseaApiKey) {
+    writeErr(
+      `${c.red("✗")} Alpha Radar needs OPENSEA_API_KEY (OpenSea drop calendar). ` +
+        `Public mints still work without one.\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+  const chains = args.chain ? [args.chain] : (defaults.alphaChains ?? []);
+  const nowMs = Date.now();
+  const drops = await fetchAlphaDrops(defaults.openseaApiKey, { types, chains, nowMs });
+  const scored = rankAlphaDrops(drops, {
+    nowMs,
+    preferredChains: chains.length > 0 ? chains : [defaults.chain],
+    chains,
+    maxPriceWei: defaults.alphaMaxPriceWei ?? defaults.maxPricePerNftWei,
+    minScore: defaults.alphaMinScore ?? 0,
+  });
+  const wallets = walletsFromEnv();
+  const readiness = evaluateReadiness({
+    requiredWei: null,
+    walletBalancesWei: wallets.map(() => null),
+    eligibility: "unknown",
+    priceCapSet: defaults.maxPricePerNftWei !== null,
+    gatedStage: false,
+    gatedMintingEnabled: defaults.allowlistMinting,
+    dryRun: defaults.dryRun,
+    clockDriftMs: null,
+    clockDriftLimitMs: defaults.clockDriftLimitMs ?? 2000,
+    rpc: resolveRpcsForChain(defaults.chain).source.startsWith("public")
+      ? "public"
+      : "private",
+    openseaKeyPresent: true,
+    stageStartMs: scored[0]?.drop.nextStartMs ?? null,
+    nowMs,
+  });
+
+  if (args.json) {
+    writeOut(
+      `${JSON.stringify(
+        {
+          disclaimer: "Signal only — not financial advice, not guaranteed alpha. Nothing was armed or spent.",
+          drops: scored.map(({ drop, score, reasons }) => ({
+            slug: drop.slug,
+            name: drop.name,
+            chain: drop.chain,
+            score,
+            reasons,
+            nextStartMs: drop.nextStartMs,
+            lowestPriceWei: drop.lowestPriceWei?.toString() ?? null,
+            maxSupply: drop.maxSupply,
+            featured: drop.featured,
+          })),
+          readiness,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    return;
+  }
+
+  writeOut(heading("Alpha Radar — early drops, ranked with reasons") + "\n");
+  writeOut(
+    info("Signal only: not financial advice, not guaranteed alpha. Nothing here arms or spends.\n"),
+  );
+  if (scored.length === 0) {
+    writeOut(warn("No drops matched your filters (ALPHA_CHAINS / ALPHA_MAX_PRICE_ETH / ALPHA_MIN_SCORE).\n"));
+  }
+  for (const { drop, score, reasons } of scored.slice(0, 10)) {
+    const when =
+      drop.nextStartMs === null
+        ? "start not stated"
+        : `opens ${formatInTimezone(drop.nextStartMs, defaults.timezone)}`;
+    const price =
+      drop.lowestPriceWei === null
+        ? "price not stated"
+        : formatEth(drop.lowestPriceWei, resolveChain(drop.chain)?.nativeSymbol ?? "ETH");
+    writeOut(`\n  ${c.bold(`${score}/100`)}  ${drop.name} ${c.gray(`(${drop.slug} · ${drop.chain || "unknown chain"})`)}\n`);
+    writeOut(field("when", when) + "\n");
+    writeOut(field("price", price) + "\n");
+    if (drop.maxSupply !== null) writeOut(field("supply", String(drop.maxSupply)) + "\n");
+    writeOut(field("why", reasons.join(" · ")) + "\n");
+    writeOut(field("next", `intern check ${drop.slug}  ·  intern watch ${drop.slug}`) + "\n");
+    if (drop.nextStartMs !== null) {
+      const alerts = alertSchedule(drop.nextStartMs, nowMs)
+        .filter((a) => a.status !== "past")
+        .map((a) => a.label)
+        .join(" → ");
+      if (alerts) writeOut(field("alerts", alerts) + "\n");
+    }
+  }
+  writeOut(heading("Never-Miss readiness") + "\n");
+  for (const item of readiness.checklist) writeOut(info(`${item}\n`));
+  for (const blocker of readiness.blockers) writeOut(warn(`blocker: ${blocker}\n`));
+  writeOut(field("next action", readiness.nextAction) + "\n");
+}
+
 
 // ── rpc ──────────────────────────────────────────────────────────────────────
 

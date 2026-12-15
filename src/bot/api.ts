@@ -58,9 +58,21 @@ export interface TgUpdate {
   callback_query?: TgCallbackQuery;
 }
 
+export type InlineButtonStyle = "primary" | "success" | "danger";
+
+/**
+ * One inline-keyboard button. Exactly one action field is set: `callback_data`
+ * (the bot's closed vocabulary), `url`, or `copy_text`. `style` colours the
+ * button on current Telegram clients (primary blue / success green / danger
+ * red); older clients ignore it and show the plain button, so the label must
+ * always carry the meaning on its own — colour is hierarchy, never the message.
+ */
 export interface InlineButton {
   text: string;
-  callback_data: string;
+  callback_data?: string;
+  url?: string;
+  copy_text?: { text: string };
+  style?: InlineButtonStyle;
 }
 
 /**
@@ -328,6 +340,36 @@ function redactOutbound(payload: object | undefined): object | undefined {
     const value = out[field];
     if (typeof value === "string") out[field] = redactKeys(value);
   }
+  // Buttons carry free text too now (labels, copy_text, urls). A copy button is
+  // exactly the kind of place an address — or, by a future bug, a key — could be
+  // pasted, so the keyboard goes through the same redaction as the message body.
+  const markup = out["reply_markup"];
+  if (typeof markup === "object" && markup !== null) {
+    const keyboard = (markup as Record<string, unknown>)["inline_keyboard"];
+    if (Array.isArray(keyboard)) {
+      out["reply_markup"] = {
+        ...(markup as Record<string, unknown>),
+        inline_keyboard: keyboard.map((row) =>
+          Array.isArray(row)
+            ? row.map((button) => {
+                if (typeof button !== "object" || button === null) return button;
+                const b: Record<string, unknown> = { ...(button as Record<string, unknown>) };
+                if (typeof b["text"] === "string") b["text"] = redactKeys(b["text"]);
+                if (typeof b["url"] === "string") b["url"] = redactKeys(b["url"]);
+                const copy = b["copy_text"];
+                if (typeof copy === "object" && copy !== null) {
+                  const text = (copy as Record<string, unknown>)["text"];
+                  if (typeof text === "string") {
+                    b["copy_text"] = { ...(copy as Record<string, unknown>), text: redactKeys(text) };
+                  }
+                }
+                return b;
+              })
+            : row,
+        ),
+      };
+    }
+  }
   return out;
 }
 
@@ -434,4 +476,21 @@ export function bold(text: string): string {
 
 export function link(label: string, url: string): string {
   return `<a href="${esc(url)}">${esc(label)}</a>`;
+}
+
+export function italic(text: string): string {
+  return `<i>${esc(text)}</i>`;
+}
+
+/**
+ * A card: already-escaped HTML lines inside a blockquote, which Telegram draws
+ * with an accent bar. `expandable` collapses it behind a tap — that is where
+ * audit detail lives so the first screen stays the money summary. The content
+ * must already be escaped by the caller (bold/code/esc), same contract as the
+ * rest of this file's composers.
+ */
+export function blockquote(html: string, expandable = false): string {
+  return expandable
+    ? `<blockquote expandable>${html}</blockquote>`
+    : `<blockquote>${html}</blockquote>`;
 }

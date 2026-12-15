@@ -92,6 +92,8 @@ import {
   BACK_ONLY,
   MAIN_MENU,
   PanelAction,
+  alphaKeyboard,
+  cancelButton,
   chainKeyboard,
   confirmKeyboard,
   dryRunButton,
@@ -99,6 +101,7 @@ import {
   parseCallback,
   quantityKeyboard,
   refreshKeyboard,
+  renderAlpha,
   renderAskTarget,
   renderChainPicker,
   renderConfirm,
@@ -106,6 +109,9 @@ import {
   renderStages,
   updatedFooter,
 } from "./panel";
+import { evaluateReadiness, fetchAlphaDrops, rankAlphaDrops } from "../core/alpha";
+import { resolveRpcsForChain } from "../core/rpc";
+import { cardHtml, kv, pill, title } from "./ui";
 import {
   AUTO_REFRESH_MS,
   EditGate,
@@ -247,25 +253,26 @@ export const BOT_COMMANDS = [
   { command: "wallets", description: "Show the loaded wallets and balances" },
   { command: "status", description: "What this chat is currently doing" },
   { command: "cancel", description: "Abandon the current setup or abort a run" },
+  { command: "alpha", description: "Alpha Radar — early upcoming drops, ranked with reasons" },
   { command: "help", description: "How to use intern" },
 ];
 
 const HELP = [
-  bold("intern"),
-  esc("A minting bot for OpenSea SeaDrop. Same engine as the CLI."),
+  title("INTERN · Help"),
+  esc("Early discovery, careful preparation, explicit confirmation. Nothing spends until you tap the green Arm button."),
   "",
-  esc("Everything works from the buttons on the panel. The commands are the same"),
-  esc("actions for people who would rather type:"),
+  cardHtml([
+    `${code("/alpha")} ${esc("— Alpha Radar: upcoming drops ranked with reasons (signal, not guaranteed alpha)")}`,
+    `${code("/mint <link|slug|0x…>")} ${esc("— prepare a mint, then confirm the money summary")}`,
+    `${code("/check <link|slug|0x…>")} ${esc("— read the drop, print the numbers, send nothing")}`,
+    `${code("/stages <link|slug|0x…>")} ${esc("— every stage, with prices and countdowns")}`,
+    `${code("/watch <link|slug|0x…>")} ${esc("— wait for a stage to open, then report")}`,
+    `${code("/wallets")} ${esc("— loaded wallets and how funding is checked")}`,
+    `${code("/status")} ${esc("— what this chat is doing right now")}`,
+    `${code("/cancel")} ${esc("— abandon setup, abort a run, or stop a live panel")}`,
+  ]),
   "",
-  `${code("/mint <link|slug|0x…>")} ${esc("— prepare a mint, then confirm before anything is sent")}`,
-  `${code("/check <link|slug|0x…>")} ${esc("— read the drop, print the numbers, send nothing")}`,
-  `${code("/stages <link|slug|0x…>")} ${esc("— every stage, with prices, windows and countdowns")}`,
-  `${code("/watch <link|slug|0x…>")} ${esc("— wait for the public stage to open")}`,
-  `${code("/wallets")} ${esc("— the wallets this bot signs with, and their balances")}`,
-  `${code("/cancel")} ${esc("— abandon setup, abort a run, or stop a live panel")}`,
-  "",
-  esc("A bare 0x address needs no chain: every configured chain is probed and the"),
-  esc("one holding the contract wins. If several hold it, you are asked which."),
+  esc("A bare 0x address needs no chain: every configured chain is probed and the one holding the contract wins. If several hold it, you are asked which."),
   "",
   bold("Never send a private key here."),
   esc(
@@ -938,11 +945,105 @@ export class SessionManager {
   private async showMenu(session: Session): Promise<void> {
     this.stopAuto(session);
     session.view = "menu";
+    await this.paint(session, this.menuText(session), MAIN_MENU);
+  }
+
+  /** Home dashboard text from already-known state only — no RPC on paint. */
+  private menuText(session: Session): string {
+    const d = this.opts.defaults;
+    return renderMenu(d.chain, this.opts.wallets.length, {
+      dryRun: d.dryRun,
+      gatedMinting: d.allowlistMinting,
+      priceCap:
+        d.maxPricePerNftWei === null ? null : formatEth(d.maxPricePerNftWei),
+      clockOffsetMs: this.clock.offset,
+      running: this.ownRuns(session.chatId).length > 0,
+      timezone: d.timezone,
+    });
+  }
+
+  /**
+   * Alpha Radar panel: read-only discovery. Prepare/Watch enter the existing
+   * flows; this panel itself never arms, signs or spends. Without an OpenSea
+   * key it says so plainly instead of showing an empty list that reads as
+   * "no drops exist".
+   */
+  private async showAlpha(session: Session): Promise<void> {
+    this.stopAuto(session);
+    const d = this.opts.defaults;
+    if (!d.openseaApiKey) {
+      await this.paint(
+        session,
+        [
+          title("Alpha Radar", pill("warn", "KEY NEEDED")),
+          "",
+          esc("Alpha Radar reads OpenSea's upcoming/featured drop calendar, which needs OPENSEA_API_KEY in the bot's .env."),
+          esc("Public mints still work without a key — paste a link or contract into New mint."),
+        ].join("\n"),
+        BACK_ONLY,
+      );
+      return;
+    }
     await this.paint(
       session,
-      renderMenu(this.opts.defaults.chain, this.opts.wallets.length),
-      MAIN_MENU,
+      `${title("Alpha Radar", pill("armed", "SCANNING"))}\n${esc("Reading upcoming and featured drops…")}`,
+      BACK_ONLY,
     );
+    try {
+      const drops = await fetchAlphaDrops(d.openseaApiKey, {
+        chains: d.alphaChains ?? [],
+        nowMs: this.now(),
+      });
+      const scored = rankAlphaDrops(drops, {
+        nowMs: this.now(),
+        preferredChains: d.alphaChains?.length ? d.alphaChains : [d.chain],
+        chains: d.alphaChains ?? [],
+        maxPriceWei: d.alphaMaxPriceWei ?? d.maxPricePerNftWei,
+        minScore: d.alphaMinScore ?? 0,
+      });
+      const readiness = evaluateReadiness({
+        requiredWei: null,
+        walletBalancesWei: this.opts.wallets.map(() => null),
+        eligibility: "unknown",
+        priceCapSet: d.maxPricePerNftWei !== null,
+        gatedStage: false,
+        gatedMintingEnabled: d.allowlistMinting,
+        dryRun: d.dryRun,
+        clockDriftMs: Math.abs(this.clock.offset),
+        clockDriftLimitMs: d.clockDriftLimitMs ?? 2000,
+        rpc: this.rpcQuality(d.chain),
+        openseaKeyPresent: true,
+        stageStartMs: scored[0]?.drop.nextStartMs ?? null,
+        nowMs: this.now(),
+      });
+      const body = [
+        renderAlpha(scored, { timezone: d.timezone, scannedAtMs: this.now() }),
+        "",
+        cardHtml([
+          bold("Never-Miss readiness"),
+          ...readiness.checklist.slice(0, 5).map(esc),
+          kv("Next", readiness.nextAction),
+        ]),
+      ].join("\n");
+      await this.paint(session, body, alphaKeyboard(scored));
+    } catch (err: unknown) {
+      const message = redactKeys(err instanceof Error ? err.message : String(err));
+      await this.paint(
+        session,
+        `${title("Alpha Radar", pill("warn", "SCAN FAILED"))}\n${esc(message)}\n${esc("Discovery failing does not affect minting — paste a drop link into New mint.")}`,
+        BACK_ONLY,
+      );
+    }
+  }
+
+  private rpcQuality(chainKey: string): "private" | "public" | "unknown" {
+    try {
+      return resolveRpcsForChain(chainKey, [], process.env).source.startsWith("public")
+        ? "public"
+        : "private";
+    } catch {
+      return "unknown";
+    }
   }
 
   // ── text commands ──────────────────────────────────────────────────────────
@@ -962,6 +1063,9 @@ export class SessionManager {
           return;
         case "help":
           await this.paint(session, HELP, BACK_ONLY);
+          return;
+        case "alpha":
+          await this.showAlpha(session);
           return;
         case "mint":
           await this.begin(session, "mint", rest);
@@ -1196,6 +1300,27 @@ export class SessionManager {
       case "auto":
         await this.toggleAuto(session, value === "on", queryId);
         return;
+      case "help":
+        await this.paint(session, HELP, BACK_ONLY);
+        return;
+      case "alpha":
+        await this.showAlpha(session);
+        return;
+      case "alphamint":
+      case "alphawatch":
+      case "alphacheck": {
+        // Slug comes from callback data, so it is validated like typed input.
+        if (!/^[a-z0-9][a-z0-9-]{0,99}$/i.test(value)) {
+          await this.ackCallback(session, queryId, "That drop button is stale. Rescan Alpha Radar.", true);
+          return;
+        }
+        await this.begin(
+          session,
+          action === "alphamint" ? "mint" : action === "alphawatch" ? "watch" : "check",
+          value,
+        );
+        return;
+      }
       case "noop":
         return;
     }
@@ -1209,7 +1334,7 @@ export class SessionManager {
       await this.paint(
         session,
         `${bold(busy.title)}\n${esc(busy.body)}`,
-        [[{ text: "❌ Cancel", callback_data: encodeCallback("cancel") }]],
+        [[cancelButton()]],
       );
       return;
     }
@@ -1482,7 +1607,7 @@ export class SessionManager {
     if (balances.length > 0) blocks.push(balances.join("\n"));
 
     for (const warning of run.warnings) blocks.push(esc(`⚠ ${warning}`));
-    blocks.push(updatedFooter(nowMs));
+    blocks.push(updatedFooter(nowMs, true, this.opts.defaults.timezone));
     return blocks.join("\n\n");
   }
 
@@ -1511,7 +1636,7 @@ export class SessionManager {
       "",
       renderStages(run.stages, run.chain, formatLocal, nowMs, this.stageCtx(run)),
       "",
-      updatedFooter(nowMs),
+      updatedFooter(nowMs, true, this.opts.defaults.timezone),
     ].join("\n");
   }
 
@@ -1726,6 +1851,7 @@ export class SessionManager {
       eligibility: run.eligibility.results,
       allowlistMinting: this.opts.defaults.allowlistMinting,
       selectedGatedStage,
+      timezone: this.opts.defaults.timezone,
     });
 
     const blocks = [body];
@@ -1755,18 +1881,19 @@ export class SessionManager {
     const buttons: InlineButton[][] = [
       [
         {
-          text: open ? "✅ Public mint now" : "✅ Public mint",
+          text: open ? "✅ Arm public mint now" : "✅ Arm public mint",
           callback_data: encodeCallback("send"),
+          style: "success",
         },
-        { text: "❌ Cancel", callback_data: encodeCallback("cancel") },
       ],
     ];
     buttons.push([dryRunButton()]);
     if (selectedGatedStage) {
       buttons.push([
         {
-          text: `⚡ Arm ${selectedGatedStage.label}`,
+          text: `✅ Arm ${selectedGatedStage.label}`,
           callback_data: encodeCallback("gated", selectedGatedStage.uuid),
+          style: "success",
         },
         {
           text: `🧪 Dry run ${selectedGatedStage.label}`,
@@ -1776,10 +1903,22 @@ export class SessionManager {
     }
     if (!open) {
       buttons.push([
-        { text: "⚡ Public now anyway", callback_data: encodeCallback("fire", "now") },
+        {
+          text: "⚠ Public now anyway",
+          callback_data: encodeCallback("fire", "now"),
+          style: "danger",
+        },
         { text: "🕐 Public at a time…", callback_data: encodeCallback("fire", "custom") },
       ]);
     }
+    buttons.push([
+      { text: "📋 Copy contract", copy_text: { text: run.contract } },
+      {
+        text: "↗ Explorer",
+        url: explorerAddress(run.chain.chainId, run.contract),
+      },
+    ]);
+    buttons.push([cancelButton()]);
 
     await this.paint(session, blocks.join("\n\n"), buttons);
   }
@@ -2051,7 +2190,7 @@ export class SessionManager {
             : "Progress is reported below. Cancel stops anything not yet broadcast.",
         ),
       ].join("\n"),
-      [[{ text: "❌ Cancel", callback_data: encodeCallback("cancel") }]],
+      [[cancelButton()]],
     );
 
     const reporter = createTelegramReporter(this.opts.client, chatId, run.chain, () => this.clock.now());
@@ -2451,11 +2590,14 @@ export class SessionManager {
       return;
     }
 
-    const lines = [bold(`👛 ${wallets.length} wallet(s)`), ""];
-    for (const wallet of wallets) lines.push(`W${wallet.index} ${code(wallet.address)}`);
-    lines.push("");
-    lines.push(esc("Balances are checked against the real required amount during a mint,"));
-    lines.push(esc("per chain — value plus the full gas ceiling, which is what a node reserves."));
+    const lines = [
+      title("Wallets", pill("ready", `${wallets.length} LOADED`)),
+      "",
+      cardHtml(wallets.map((wallet) => `W${wallet.index} ${code(wallet.address)}`)),
+      "",
+      esc("Balances are checked against the real required amount during a mint, per chain — value plus the full gas ceiling, which is what a node reserves."),
+      esc("Keys live in the bot's .env and are never accepted over Telegram."),
+    ];
     await this.paint(session, lines.join("\n"), BACK_ONLY);
   }
 
@@ -2483,7 +2625,11 @@ export class SessionManager {
     // The lock is the truth; the view is a display flag any panel can overwrite.
     const own = this.ownRuns(session.chatId).length > 0;
     const state = own ? "Running. Cancel to abort." : describe[was];
-    const lines = [bold("📈 Status"), "", esc(state)];
+    const lines = [
+      title("Status", pill(own ? "armed" : "ready", own ? "RUNNING" : "READY")),
+      "",
+      esc(state),
+    ];
     const run = session.draft.run;
     if (run) {
       lines.push(esc(`target: ${shortAddress(run.contract)} on ${run.chain.name}`));
@@ -2510,7 +2656,7 @@ export class SessionManager {
         ),
       );
     }
-    lines.push("", updatedFooter(this.now()));
+    lines.push("", updatedFooter(this.now(), true, this.opts.defaults.timezone));
     await this.paint(session, lines.join("\n"), BACK_ONLY);
   }
 
@@ -2590,7 +2736,7 @@ export class SessionManager {
     await this.paint(
       session,
       [
-        renderMenu(this.opts.defaults.chain, this.opts.wallets.length),
+        this.menuText(session),
         "",
         esc(had ? "Cancelled. Nothing was sent." : "Nothing to cancel."),
       ].join("\n"),
