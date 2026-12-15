@@ -29,6 +29,8 @@ import { LoadedWallet, formatEth, weiToGwei } from "../core/wallets";
 import { WalletEligibility, eligibilityIcon, eligibilityLabel } from "../core/eligibility";
 import { shortAddress } from "../core/target";
 import { InlineButton, bold, code, esc } from "./api";
+import { ScoredAlphaDrop } from "../core/alpha";
+import { DEFAULT_TIMEZONE, cardHtml, details, formatClockInTimezone, formatInTimezone, kv, pill, progressBar, title } from "./ui";
 
 export interface SelectedGatedStage {
   uuid: string;
@@ -63,6 +65,14 @@ export const PANEL_ACTIONS = [
   "refresh",
   "auto",
   "noop",
+  "help",
+  // Alpha Radar: read-only discovery. alphamint/alphawatch/alphacheck carry a
+  // collection slug and enter the existing prepare/watch/check flows — they
+  // never arm or sign anything by themselves.
+  "alpha",
+  "alphamint",
+  "alphawatch",
+  "alphacheck",
 ] as const;
 
 export type PanelAction = (typeof PANEL_ACTIONS)[number];
@@ -99,25 +109,35 @@ export function parseCallback(data: string | undefined): ParsedCallback | null {
 
 // ── keyboards ────────────────────────────────────────────────────────────────
 
+/**
+ * Home keyboard: one wide primary action, then paired secondaries. No Cancel
+ * here — there is nothing to cancel on the home screen, and a red button that
+ * does nothing teaches operators to ignore the one that matters.
+ */
 export const MAIN_MENU: InlineButton[][] = [
+  [{ text: "🎯 New mint", callback_data: encodeCallback("mint"), style: "primary" }],
   [
-    { text: "🎯 Mint", callback_data: encodeCallback("mint") },
-    { text: "🔍 Check", callback_data: encodeCallback("check") },
+    { text: "🔍 Check drop", callback_data: encodeCallback("check") },
+    { text: "📊 Stages", callback_data: encodeCallback("stages") },
   ],
   [
+    { text: "📡 Alpha Radar", callback_data: encodeCallback("alpha") },
     { text: "👀 Watch", callback_data: encodeCallback("watch") },
-    { text: "📊 Stages", callback_data: encodeCallback("stages") },
   ],
   [
     { text: "👛 Wallets", callback_data: encodeCallback("wallets") },
     { text: "📈 Status", callback_data: encodeCallback("status") },
   ],
-  [{ text: "❌ Cancel", callback_data: encodeCallback("cancel") }],
+  [{ text: "❔ Help", callback_data: encodeCallback("help") }],
 ];
 
 export const BACK_ONLY: InlineButton[][] = [
-  [{ text: "← Menu", callback_data: encodeCallback("menu") }],
+  [{ text: "← Home", callback_data: encodeCallback("menu") }],
 ];
+
+export function cancelButton(): InlineButton {
+  return { text: "❌ Cancel", callback_data: encodeCallback("cancel"), style: "danger" };
+}
 
 /** Two per row: eight chains in four rows reads better than one long column. */
 export function chainKeyboard(chains: ChainProfile[] = CHAINS): InlineButton[][] {
@@ -130,7 +150,7 @@ export function chainKeyboard(chains: ChainProfile[] = CHAINS): InlineButton[][]
       })),
     );
   }
-  rows.push([{ text: "❌ Cancel", callback_data: encodeCallback("cancel") }]);
+  rows.push([cancelButton()]);
   return rows;
 }
 
@@ -140,24 +160,26 @@ export function quantityKeyboard(): InlineButton[][] {
       text: String(n),
       callback_data: encodeCallback("qty", String(n)),
     })),
-    [{ text: "❌ Cancel", callback_data: encodeCallback("cancel") }],
-  ];
-}
-
-/** Confirm keyboard. Nothing signs until ✅ Send. */
-export function confirmKeyboard(): InlineButton[][] {
-  return [
-    [
-      { text: "✅ Send", callback_data: encodeCallback("send") },
-      { text: "❌ Cancel", callback_data: encodeCallback("cancel") },
-    ],
+    [cancelButton()],
   ];
 }
 
 /**
- * The dry-run button, offered wherever ✅ Send is.
+ * Confirm keyboard. Nothing signs until the green Arm button. It is wide and
+ * alone on its row; Cancel is wide, red and separated, so a thumb aiming for
+ * one cannot land on the other.
+ */
+export function confirmKeyboard(): InlineButton[][] {
+  return [
+    [{ text: "✅ Arm mint", callback_data: encodeCallback("send"), style: "success" }],
+    [cancelButton()],
+  ];
+}
+
+/**
+ * The dry-run button, offered wherever Arm is.
  *
- * Deliberately on its own row and below Send rather than beside it: the two do
+ * Deliberately on its own row and below Arm rather than beside it: the two do
  * very different things and a mis-tap in either direction is expensive — one
  * spends money unexpectedly, the other fails to spend it when the operator meant
  * to mint.
@@ -176,29 +198,97 @@ export function refreshKeyboard(autoOn: boolean): InlineButton[][] {
         callback_data: encodeCallback("auto", autoOn ? "off" : "on"),
       },
     ],
-    [{ text: "← Menu", callback_data: encodeCallback("menu") }],
+    [{ text: "← Home", callback_data: encodeCallback("menu") }],
   ];
+}
+
+/**
+ * Alpha Radar actions: one row per drop, entering the existing flows.
+ * Prepare goes to the normal mint setup (quantity → confirm → explicit Arm);
+ * nothing here spends. Slugs are length-checked by the session before use.
+ */
+export function alphaKeyboard(scored: ScoredAlphaDrop[]): InlineButton[][] {
+  const rows: InlineButton[][] = scored
+    .filter(({ drop }) => Buffer.byteLength(encodeCallback("alphamint", drop.slug)) <= 64)
+    .slice(0, 5)
+    .map(({ drop }) => {
+    const name = drop.name.length > 18 ? `${drop.name.slice(0, 17)}…` : drop.name;
+    return [
+      {
+        text: `🎯 Prepare ${name}`,
+        callback_data: encodeCallback("alphamint", drop.slug),
+        style: "primary" as const,
+      },
+      { text: "👀 Watch", callback_data: encodeCallback("alphawatch", drop.slug) },
+    ];
+  });
+  rows.push([
+    { text: "🔄 Rescan", callback_data: encodeCallback("alpha") },
+    { text: "← Home", callback_data: encodeCallback("menu") },
+  ]);
+  return rows;
 }
 
 // ── views ────────────────────────────────────────────────────────────────────
 
-export function renderMenu(chainName: string, walletCount: number): string {
+export interface MenuOptions {
+  dryRun?: boolean;
+  gatedMinting?: boolean;
+  /** Formatted price cap, e.g. "0.05 ETH", or null when unset. */
+  priceCap?: string | null;
+  clockOffsetMs?: number;
+  running?: boolean;
+  timezone?: string;
+}
+
+/**
+ * Home dashboard. Everything shown is already-known local state — painting the
+ * menu never waits on an RPC call, so the first screen is instant and cannot
+ * fail because a provider is having a bad minute.
+ */
+export function renderMenu(chainName: string, walletCount: number, opts: MenuOptions = {}): string {
+  const ready = !opts.running;
+  const lines = [
+    kv("Network", chainName),
+    kv("Wallets", `${walletCount} loaded`),
+  ];
+  if (opts.clockOffsetMs !== undefined) {
+    const sign = opts.clockOffsetMs >= 0 ? "+" : "";
+    lines.push(kv("Clock", `${sign}${opts.clockOffsetMs}ms correction`));
+  }
+  lines.push(
+    kv(
+      "Safety",
+      [
+        opts.dryRun ? "DRY-RUN ON (broadcasts nothing)" : "live mode",
+        opts.gatedMinting ? "gated stages on" : "gated stages off",
+        opts.priceCap ? `price cap ${opts.priceCap}` : "no price cap set",
+      ].join(" · "),
+    ),
+  );
+  if (opts.timezone) lines.push(kv("Times shown in", opts.timezone));
   return [
-    bold("intern"),
-    esc("OpenSea SeaDrop mint sniper. Pre-signed, clock-corrected, multi-RPC."),
+    title("INTERN · Mint Console", pill(ready ? "ready" : "armed", ready ? "READY" : "RUNNING")),
+    esc("OpenSea SeaDrop mints, prepared early and fired at T-0."),
     "",
-    `${esc("chain:")} ${code(chainName)}   ${esc("wallets:")} ${code(String(walletCount))}`,
+    cardHtml(lines),
     "",
-    esc("Pick an action. Nothing sends until you confirm."),
+    esc("Nothing sends until you confirm the money summary."),
   ].join("\n");
 }
 
 export function renderAskTarget(what: string): string {
   return [
-    bold(what),
+    title(what),
     "",
-    esc("Send a contract address or an OpenSea link."),
-    esc("A bare 0x address is fine — the chain is detected automatically."),
+    esc("Send one of these:"),
+    cardHtml([
+      `${esc("OpenSea link")} — ${code("opensea.io/collection/<slug>")}`,
+      `${esc("Collection slug")} — ${code("tadaaaaaa")}`,
+      `${esc("Contract address")} — ${code("0x1234…5678")} ${esc("(chain detected automatically)")}`,
+    ]),
+    "",
+    esc("Reading a drop spends nothing. You confirm before anything is signed."),
   ].join("\n");
 }
 
@@ -238,22 +328,32 @@ export function renderStages(
   nowMs: number,
   ctx: StageContext = {},
 ): string {
-  const lines = [bold("Stages")];
+  const lines = [title("Stages", pill("armed", chain.name.toUpperCase()))];
 
   if (table.rows.length === 0) {
-    lines.push("", esc("No stages are configured for this drop yet."));
+    lines.push("", esc("No stages are configured for this drop yet. Watch it and intern will report when one appears."));
   }
 
   const cells = allStageCells(table, chain, fmtTime, ctx);
   for (const cell of cells) {
-    lines.push("");
-    lines.push(`${bold(cell.stage)}  ${esc(`[${cell.source}]`)}`);
-    lines.push(esc(`price:  ${cell.price}`));
-    lines.push(esc(`window: ${cell.window}`));
-    lines.push(esc(`cap:    ${cell.cap} per wallet`));
-    lines.push(esc(`status: ${cell.status}`));
-    lines.push(esc(`left:   ${cell.mintsLeft}`));
-    lines.push(esc(`can we: ${cell.eligibility}`));
+    const statusPill = cell.status.includes("live")
+      ? pill("live", "LIVE")
+      : cell.status.includes("ended")
+        ? pill("ended", "ENDED")
+        : pill("armed", "UPCOMING");
+    lines.push(
+      "",
+      cardHtml([
+        `${bold(cell.stage)}  ${esc(statusPill)}`,
+        kv("Price", cell.price),
+        kv("Window", cell.window),
+        kv("Limit", `${cell.cap} per wallet`),
+        kv("Status", cell.status),
+        kv("Left", cell.mintsLeft),
+        kv("Your wallets", cell.eligibility),
+        esc(`Source: ${cell.source}`),
+      ]),
+    );
   }
 
   const summary = stageSummaryLines(
@@ -266,8 +366,65 @@ export function renderStages(
   }
 
   if (table.apiNotice) {
-    lines.push("");
-    lines.push(esc(`⚠ ${table.apiNotice}`));
+    lines.push("", esc(`⚠ ${table.apiNotice}`));
+  }
+  return lines.join("\n");
+}
+
+function resolveChainSymbol(chainKey: string): string {
+  return CHAINS.find((c) => c.key === chainKey)?.nativeSymbol ?? "ETH";
+}
+
+/**
+ * Alpha Radar list. Signal, not financial advice and not guaranteed alpha:
+ * the score ranks attention by stated rules, and every reason is shown so the
+ * operator can disagree with it. Preparing a drop enters the normal flow;
+ * nothing here arms or spends.
+ */
+export function renderAlpha(
+  scored: ScoredAlphaDrop[],
+  opts: { timezone?: string; scannedAtMs?: number } = {},
+): string {
+  const tz = opts.timezone ?? DEFAULT_TIMEZONE;
+  const lines = [
+    title("Alpha Radar", pill("armed", "EARLY DROPS")),
+    esc("Upcoming OpenSea drops ranked by transparent rules. Signal only — not financial advice, not guaranteed alpha."),
+  ];
+  if (scored.length === 0) {
+    lines.push(
+      "",
+      esc("No upcoming drops matched your filters. Loosen ALPHA_CHAINS / ALPHA_MAX_PRICE_ETH / ALPHA_MIN_SCORE, or rescan later."),
+    );
+  }
+  for (const { drop, score, reasons } of scored.slice(0, 5)) {
+    const when =
+      drop.nextStartMs === null
+        ? "start not stated"
+        : `opens ${formatInTimezone(drop.nextStartMs, tz)}`;
+    const price =
+      drop.lowestPriceWei === null
+        ? "price not stated"
+        : drop.lowestPriceWei === 0n
+          ? "free"
+          : formatEth(drop.lowestPriceWei, resolveChainSymbol(drop.chain));
+    lines.push(
+      "",
+      cardHtml([
+        `${bold(drop.name)}  ${esc(`score ${score}/100`)}`,
+        kv("Chain", drop.chain || "unknown"),
+        kv("When", when),
+        kv("Price", price),
+        ...(drop.maxSupply !== null ? [kv("Supply", drop.maxSupply.toLocaleString("en-US"))] : []),
+        esc(reasons.join(" · ")),
+      ]),
+    );
+  }
+  lines.push(
+    "",
+    esc("Prepare = normal mint setup with eligibility + funding checks. Arm still needs your explicit confirm under your price cap."),
+  );
+  if (opts.scannedAtMs !== undefined) {
+    lines.push(esc(`Scanned ${formatClockInTimezone(opts.scannedAtMs, tz)}`));
   }
   return lines.join("\n");
 }
@@ -294,6 +451,7 @@ export function renderConfirm(opts: {
   allowlistMinting?: boolean;
   allWallets?: LoadedWallet[];
   selectedGatedStage?: SelectedGatedStage;
+  timezone?: string;
 }): string {
   const { plan, chain, quantity, wallets } = opts;
   const perWallet = plan.value;
@@ -303,9 +461,61 @@ export function renderConfirm(opts: {
   const startMs = plan.drop.startTime * 1000;
   const open = opts.nowMs >= startMs;
 
-  const lines = [
-    bold("Confirm mint"),
+  const tz = opts.timezone ?? DEFAULT_TIMEZONE;
+  const selected = opts.selectedGatedStage;
+  const selectedTotal = selected
+    ? selected.walletTerms.reduce((sum, term) => sum + term.priceWei * BigInt(quantity), 0n)
+    : null;
+  const selectedGas = selected
+    ? opts.gasLimit * opts.maxFeeWei * BigInt(selected.eligibleWallets.length)
+    : null;
+  const mintCost = selectedTotal ?? total;
+  const worstCase = selectedTotal !== null && selectedGas !== null
+    ? selectedTotal + selectedGas
+    : total + worstGas;
+  const walletCount = selected ? selected.eligibleWallets.length : wallets.length;
+  const stageLabel = selected ? selected.label : "Public";
+  const stageStartMs = selected ? selected.startMs : startMs;
+  const stageOpen = opts.nowMs >= stageStartMs;
+
+  // Money first: the decision fits one phone screen. Everything an auditor
+  // wants — contract, variant, eligibility matrix, gated status — is in the
+  // expandable Details card below, unchanged in content.
+  const summary = [
+    title(
+      `Confirm mint — ${opts.collectionName ?? "unnamed"}`,
+      pill(stageOpen ? "live" : "armed", stageOpen ? "OPEN NOW" : "NOT SIGNED"),
+    ),
+    esc(
+      `${stageLabel} stage · ${chain.name} · ` +
+        (stageOpen
+          ? "open now"
+          : `opens in ${formatCoarse(stageStartMs - opts.nowMs)} (${formatInTimezone(stageStartMs, tz)})`),
+    ),
     "",
+    cardHtml([
+      kv("You mint", `${quantity} × ${walletCount} wallet(s) = ${quantity * walletCount} NFT(s)`),
+      kv("Mint cost", formatEth(mintCost, symbol)),
+      kv("Gas worst case", formatEth(worstCase - mintCost, symbol)),
+      `${esc("You pay at most:")} ${bold(formatEth(worstCase, symbol))}`,
+      kv(
+        "Wallets",
+        (selected ? selected.eligibleWallets : wallets)
+          .map((w) => `W${w.index} ${shortAddress(w.address)}`)
+          .join(", ") || "none selected",
+      ),
+      ...(plan.supply.maxSupply !== null && plan.supply.totalSupply !== null
+        ? [
+            kv(
+              "Supply left",
+              `${plan.supply.maxSupply > plan.supply.totalSupply ? plan.supply.maxSupply - plan.supply.totalSupply : 0n} / ${plan.supply.maxSupply} ${progressBar(Number(plan.supply.maxSupply - plan.supply.totalSupply), Number(plan.supply.maxSupply))}`,
+            ),
+          ]
+        : []),
+    ]),
+  ];
+
+  const lines: string[] = [
     `${esc("collection:")} ${esc(opts.collectionName ?? "unnamed")}`,
     `${esc("chain:")}      ${esc(chain.name)} ${esc(`(id ${chain.chainId})`)}`,
     `${esc("contract:")}   ${code(plan.nftContract)}`,
@@ -325,7 +535,7 @@ export function renderConfirm(opts: {
   lines.push(
     "",
     `${esc(opts.selectedGatedStage ? "public stage:" : "stage:")}      ${esc(open ? "open now" : `opens in ${formatCoarse(startMs - opts.nowMs)}`)}`,
-    `${esc(opts.selectedGatedStage ? "public window:" : "window:")}     ${esc(`${fmtShort(startMs)} → ${plan.drop.endTime > 0 ? fmtShort(plan.drop.endTime * 1000) : "no end"}`)}`,
+    `${esc(opts.selectedGatedStage ? "public window:" : "window:")}     ${esc(`${fmtShort(startMs, tz)} → ${plan.drop.endTime > 0 ? fmtShort(plan.drop.endTime * 1000, tz) : "no end"}`)}`,
     `${esc("fire mode:")}  ${esc(opts.fireMode)}`,
     "",
     `${esc("gas ceiling:")} ${esc(`${weiToGwei(opts.maxFeeWei).toFixed(4)} gwei`)} ${esc("(a maximum, not a payment)")}`,
@@ -408,7 +618,7 @@ export function renderConfirm(opts: {
         ...selected.walletTerms.map((term) =>
           esc(`W${term.wallet.index} stage price: ${formatEth(term.priceWei, symbol)} × ${quantity}${term.maxMintable === null ? " · no stated wallet cap" : ` · wallet limit ${term.maxMintable}`}${term.maxMintablePerToken === null ? "" : ` · per-token limit ${term.maxMintablePerToken}`}`),
         ),
-        esc(`stage window: ${fmtShort(selected.startMs)} → ${fmtShort(selected.endMs)}`),
+        esc(`stage window: ${fmtShort(selected.startMs, tz)} → ${fmtShort(selected.endMs, tz)}`),
         esc(`selected-stage mint cost: ${formatEth(selectedTotal, symbol)}`),
         esc(`selected-stage worst case: ${formatEth(selectedTotal + selectedGas, symbol)} if every gas ceiling is fully used`),
         esc(`selected-stage timing: ${opens}`),
@@ -442,16 +652,26 @@ export function renderConfirm(opts: {
     );
   }
 
-  lines.push("", esc("Nothing has been signed. ✅ Send is the point of no return."));
-  return lines.join("\n");
+  return [
+    ...summary,
+    "",
+    details("Details — contract, eligibility, gated status", lines),
+    "",
+    esc("Nothing has been signed. The green Arm button is the point of no return."),
+  ].join("\n");
 }
 
-function fmtShort(ms: number): string {
-  return new Date(ms).toISOString().replace("T", " ").slice(0, 16) + "Z";
+function fmtShort(ms: number, timezone: string = DEFAULT_TIMEZONE): string {
+  return formatInTimezone(ms, timezone);
 }
 
 /** The "updated at" footer required on every refreshable panel. */
-export function updatedFooter(nowMs: number, chainHead = true): string {
-  const stamp = new Date(nowMs).toISOString().slice(11, 19);
-  return esc(`updated ${stamp} (${chainHead ? "chain head time" : "local time"})`);
+export function updatedFooter(
+  nowMs: number,
+  chainHead = true,
+  timezone: string = DEFAULT_TIMEZONE,
+): string {
+  return esc(
+    `updated ${formatClockInTimezone(nowMs, timezone)} (${chainHead ? "chain head time" : "local time"})`,
+  );
 }

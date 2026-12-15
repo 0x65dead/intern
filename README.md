@@ -82,6 +82,7 @@ intern init       # writes a commented .env (mode 0600)
 | `intern rpc` | rank your endpoints by measured latency |
 | `intern clock` | measure your clock against the network |
 | `intern init` | write a `.env` template |
+| `intern alpha [type]` | Alpha Radar — upcoming/featured drops ranked with reasons. Signal only, never spends. Needs `OPENSEA_API_KEY` |
 | `intern bot` | run the Telegram bot |
 
 A target is an OpenSea link, a collection slug, or a contract address. Links carry
@@ -151,26 +152,63 @@ the thing you are looking at never gets buried under the history of how you got
 there.
 
 ```
-┌─────────────────────────────────┐
-│  intern                         │
-│  chain: ethereum   wallets: 3   │
-├─────────────────────────────────┤
-│  🎯 Mint        🔍 Check        │
-│  👀 Watch       📊 Stages       │
-│  👛 Wallets     📈 Status       │
-│  ❌ Cancel                      │
-└─────────────────────────────────┘
+INTERN · Mint Console        ● READY
+Network: base · Wallets: 5 loaded
+Clock: +38ms correction
+Safety: live mode · gated stages on · price cap 0.05 ETH
+Times shown in: Africa/Lagos
+
+[ 🎯 New mint            ]  (blue, wide)
+[ 🔍 Check drop ] [ 📊 Stages ]
+[ 📡 Alpha Radar ] [ 👀 Watch ]
+[ 👛 Wallets ] [ 📈 Status ]
+[ ❔ Help ]
 ```
+
+One primary action per screen: blue for the main action, green only for the
+final Arm, red only for Cancel — and no Cancel on the home screen, where there
+is nothing to cancel. Screens are cards; audit detail (contract, variant,
+eligibility matrix) sits in an expandable Details block under a money-first
+summary: *you mint X, mint cost, gas worst case, you pay at most*. Times render
+in `INTERN_TIMEZONE` (default `Africa/Lagos`, display only). Older Telegram
+clients ignore button colours and show plain buttons; labels carry the meaning.
 
 Every tap is acknowledged the instant it arrives — Telegram spins the button for
 about thirty seconds otherwise, and preparing a run takes long enough for that to
 look like a bot that has died. A button from an older deployment is rejected with a
 visible message rather than silently doing nothing.
 
-**Nothing signs before ✅ Send.** 🎯 Mint walks target → chain → quantity → a
-pre-flight panel showing the contract, the chain, the per-wallet and total cost, the
-stage being fired at and the wallets involved. Only ✅ Send reaches a key. ❌ Cancel
-works from any panel, and aborts a run in flight.
+**Nothing signs before the green Arm button.** 🎯 New mint walks target →
+quantity → a money-first confirm card (stage, local opening time, total cost,
+worst case, wallets) with contract/eligibility detail one tap below. Only Arm
+reaches a key. ❌ Cancel works from any panel, and aborts a run in flight.
+
+### Alpha Radar + Never-Miss readiness
+
+Early positioning is where mints are won before they open. `intern alpha` and
+`/alpha` scan OpenSea's upcoming + featured drop calendar
+(`GET /api/v2/drops`, needs `OPENSEA_API_KEY`), dedupe it, and rank drops by
+transparent rules — time to open, stated price, chain preference, stated
+supply, stage shape, eligibility/data completeness. Every score prints its
+reasons. Filters: `ALPHA_CHAINS`, `ALPHA_MAX_PRICE_ETH` (falls back to
+`MAX_PRICE_PER_NFT`), `ALPHA_MIN_SCORE`, `ALPHA_SCAN_MINUTES`. Unknown price,
+time or supply stays unknown — never invented, never assumed free.
+
+From the radar, one tap enters the existing Check / Watch / Prepare flows, and
+the panel shows a Never-Miss readiness checklist: wallets funded for the known
+total, eligibility prechecked, price cap set, gated minting enabled, dry-run
+state, clock drift, private vs public RPC, OpenSea key, stage time known —
+with alerts planned at T-24h, T-1h, T-10m and the T-60s pre-arm deadline.
+
+**Limits, plainly:** alpha here means early discovery + readiness, not
+guaranteed profit — no score predicts demand or floor price, and this is not
+financial advice. Never-Miss means redundancy, readiness and alerts, not a
+guarantee: sequencer latency, a sold-out stage, ineligibility, or an
+RPC/OpenSea outage can still miss a mint. Radar never arms or spends; arming
+still needs your explicit confirm under your price cap. Watchlist persistence
+and a live SeaDrop event watcher (`PublicDropUpdated` / `AllowListUpdated` /
+`SignerUpdated` — filter helper in `src/core/alpha.ts`) are the next step, not
+in this change.
 
 ### Live panels
 
@@ -193,6 +231,7 @@ one chat while a mint is prepared in another.
 | `/watch <target>` | wait for a public stage to open |
 | `/wallets` | the wallets it signs with |
 | `/status` | what this chat is doing |
+| `/alpha` | Alpha Radar — early upcoming drops, ranked with reasons |
 | `/cancel` | abandon setup, abort a run, or stop a live panel |
 
 The slash commands are a power-user path over the same session and the same state

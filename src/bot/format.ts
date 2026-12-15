@@ -224,19 +224,22 @@ export function createTelegramReporter(
   chain: ChainProfile,
   now: () => number,
 ): { handle: (event: EngineEvent) => void; settle: () => Promise<boolean> } {
-  const live = new LiveMessage(client, chatId, bold("Minting"), now);
+  const live = new LiveMessage(client, chatId, bold("Minting · live run"), now);
   let lastCountdown = 0;
   let dry = false;
 
   const handle = (event: EngineEvent): void => {
     switch (event.type) {
       case "phase": {
+        // Stepper labels: ① Prepared → ② Signed → ③ Waiting → ④ Broadcast →
+        // ⑤ Receipts. The number tells the operator how far the run is from
+        // done without reading the whole log.
         const names: Record<string, string> = {
-          prepare: "Preparing",
-          simulate: "Simulating",
-          sign: "Signing",
-          wait: "Waiting for T-0",
-          receipts: "Waiting for receipts",
+          prepare: "① Prepared — reading drop, checking wallets",
+          simulate: "① Prepared — simulating",
+          sign: "② Signed — pre-signing transactions",
+          wait: "③ Waiting for T-0",
+          receipts: "⑤ Receipts — waiting for confirmations",
         };
         live.append(`\n${bold(names[event.name] ?? event.name)}${event.detail ? esc(` — ${event.detail}`) : ""}`);
         break;
@@ -291,7 +294,7 @@ export function createTelegramReporter(
         const at = now();
         if (at - lastCountdown < 3_000) break;
         lastCountdown = at;
-        live.setTail(esc(`◷ ${formatRemaining(event.remainingMs)} until dispatch`));
+        live.setTail(esc(`③ Waiting · ${formatRemaining(event.remainingMs)} until dispatch`));
         break;
       }
 
@@ -300,7 +303,7 @@ export function createTelegramReporter(
       case "fired":
         live.setTail(null);
         live.append(
-          `${bold(`▲ DISPATCHED ${event.count} transaction(s)`)}${esc(` in ${event.dispatchMs.toFixed(2)}ms`)}${
+          `${bold(`④ Broadcast — dispatched ${event.count} transaction(s)`)}${esc(` in ${event.dispatchMs.toFixed(2)}ms`)}${
             event.timingErrorMs !== 0
               ? esc(` · ${event.timingErrorMs > 0 ? "+" : ""}${event.timingErrorMs.toFixed(0)}ms from target`)
               : ""
@@ -329,7 +332,7 @@ export function createTelegramReporter(
       case "receipt":
         // Also per-wallet. Sixty of these land within a block or two of each other.
         live.append(
-          `${event.success ? bold("MINTED") : bold("REVERTED")} ${esc(`W${event.index} · block ${event.block} · gas ${event.gasUsed}`)}` +
+          `${event.success ? bold("✓ Minted") : bold("✗ Reverted")} ${esc(`W${event.index} · block ${event.block} · gas used ${event.gasUsed}`)}` +
             (event.reason ? `\n${esc(event.reason)}` : ""),
         );
         break;
@@ -373,8 +376,8 @@ export function createTelegramReporter(
         if (dry) break;
         live.append(
           event.minted > 0
-            ? bold(`✓ ${event.minted} wallet(s) minted`)
-            : bold("✗ nothing minted"),
+            ? bold(`⑤ Done — ${event.minted} wallet(s) minted`)
+            : bold("⑤ Done — nothing minted"),
         );
         break;
     }

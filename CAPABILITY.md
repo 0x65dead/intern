@@ -237,6 +237,20 @@ refuses outright at `CLOCK_DRIFT_LIMIT_MS` — nobody is watching it.
 
 ### 3. Read the drop
 
+Find drops early with Alpha Radar (needs `OPENSEA_API_KEY`):
+
+```bash
+node dist/cli/index.js alpha --chain base
+```
+
+It ranks upcoming/featured OpenSea drops by transparent rules and prints the
+reasons, plus a Never-Miss readiness checklist. Signal only — not financial
+advice, not guaranteed alpha, and it never arms or spends. Position early:
+check eligibility, fund wallets, set `MAX_PRICE_PER_NFT`, then prepare the
+drop so arming happens before the T-60s pre-arm deadline. Alerts are planned
+at T-24h, T-1h, T-10m and T-60s; readiness is not a guarantee of inclusion.
+
+
 ```bash
 node dist/cli/index.js check <target> --chain base
 ```

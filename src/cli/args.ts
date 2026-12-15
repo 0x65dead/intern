@@ -55,6 +55,7 @@ export const KNOWN_COMMANDS = new Set([
   "clock",
   "init",
   "bot",
+  "alpha",
   "help",
 ]);
 
@@ -276,6 +277,8 @@ COMMANDS
   clock               Measure this machine's clock error against the chain.
   init                Write a commented .env template.
   bot                 Run the Telegram bot.
+  alpha [type]        Alpha Radar: upcoming/featured drops ranked with reasons.
+                      Signal only, never spends. Needs OPENSEA_API_KEY.
   help                Show this text.
 
 TARGET
@@ -312,6 +315,8 @@ EXAMPLES
   intern mint 0xabc…def --chain base --at 21:00 --max-fee 0.05 -y
   intern mint tadaaaaaa --chain base --wallets 0,2
   intern rpc --chain base
+  intern alpha --chain base
+  intern alpha upcoming --json
   intern bot
 
 NOTES

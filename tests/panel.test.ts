@@ -11,6 +11,7 @@ import { describe, it } from "node:test";
 import {
   MAIN_MENU,
   PANEL_ACTIONS,
+  alphaKeyboard,
   dryRunButton,
   chainKeyboard,
   confirmKeyboard,
@@ -19,7 +20,11 @@ import {
   parseCallback,
   quantityKeyboard,
   refreshKeyboard,
+  renderAlpha,
+  renderAskTarget,
+  renderMenu,
 } from "../src/bot/panel";
+import { formatInTimezone, progressBar } from "../src/bot/ui";
 import {
   AUTO_REFRESH_MS,
   EditGate,
@@ -117,22 +122,26 @@ describe("keyboards", () => {
   it("keeps every callback payload inside Telegram's 64-byte limit", () => {
     for (const row of chainKeyboard()) {
       for (const button of row) {
-        assert.ok(Buffer.byteLength(button.callback_data) <= 64);
+        assert.ok(Buffer.byteLength(button.callback_data ?? "") <= 64);
       }
     }
   });
 
-  it("offers the seven main-menu actions the spec fixes", () => {
+  it("offers one wide primary action and no Cancel on home", () => {
     const labels = MAIN_MENU.flat().map((b) => b.text);
     assert.deepEqual(labels, [
-      "🎯 Mint",
-      "🔍 Check",
-      "👀 Watch",
+      "🎯 New mint",
+      "🔍 Check drop",
       "📊 Stages",
+      "📡 Alpha Radar",
+      "👀 Watch",
       "👛 Wallets",
       "📈 Status",
-      "❌ Cancel",
+      "❔ Help",
     ]);
+    assert.equal(MAIN_MENU[0]!.length, 1);
+    assert.equal(MAIN_MENU[0]![0]!.style, "primary");
+    assert.ok(!labels.some((l) => /cancel/i.test(l)), "home has nothing to cancel");
   });
 
   it("pairs chains two to a row and ends with cancel", () => {
@@ -148,12 +157,16 @@ describe("keyboards", () => {
     for (const row of keyboard) assert.ok(row.length > 0);
   });
 
-  it("puts Send and Cancel on the confirm step and nothing else", () => {
-    // Nothing signs until ✅ Send, so this keyboard must not grow a shortcut.
-    const buttons = confirmKeyboard().flat();
+  it("puts a wide green Arm and a separated red Cancel on confirm, nothing else", () => {
+    // Nothing signs until Arm, so this keyboard must not grow a shortcut.
+    const rows = confirmKeyboard();
+    const buttons = rows.flat();
     assert.equal(buttons.length, 2);
-    assert.deepEqual(buttons.map((b) => b.text), ["✅ Send", "❌ Cancel"]);
+    assert.deepEqual(buttons.map((b) => b.text), ["✅ Arm mint", "❌ Cancel"]);
     assert.equal(buttons[0]!.callback_data, "send");
+    assert.equal(buttons[0]!.style, "success");
+    assert.equal(buttons[1]!.style, "danger");
+    assert.equal(rows.length, 2, "Arm and Cancel are separated rows");
   });
 
   it("makes the auto toggle request the opposite of its current state", () => {
@@ -281,11 +294,79 @@ describe("the dry-run button", () => {
     // The two buttons sit on the same panel and do opposite things. A shared
     // prefix would make a truncated or mangled callback resolve to the wrong one.
     assert.notEqual(dryRunButton().callback_data, encodeCallback("send"));
-    assert.ok(!dryRunButton().callback_data.startsWith("send"));
+    assert.ok(!(dryRunButton().callback_data ?? "").startsWith("send"));
   });
 
   it("says what it does in the label", () => {
     assert.match(dryRunButton().text, /dry run/i);
+  });
+});
+
+describe("native redesign screens", () => {
+  it("renders a dashboard menu with safety state and no RPC-shaped gaps", () => {
+    const text = renderMenu("base", 5, {
+      dryRun: false,
+      gatedMinting: true,
+      priceCap: "0.05 ETH",
+      clockOffsetMs: 38,
+      timezone: "Africa/Lagos",
+    });
+    assert.match(text, /INTERN · Mint Console/);
+    assert.match(text, /READY/);
+    assert.match(text, /price cap 0\.05 ETH/);
+    assert.match(text, /<blockquote>/);
+    assert.match(text, /Nothing sends until you confirm/);
+  });
+
+  it("asks for a target with concrete examples", () => {
+    const text = renderAskTarget("🎯 New mint");
+    assert.match(text, /opensea\.io\/collection/);
+    assert.match(text, /chain detected automatically/);
+    assert.match(text, /spends nothing/);
+  });
+
+  it("renders alpha drops with score, reasons and the honesty disclaimer", () => {
+    const scored = [
+      {
+        score: 82,
+        reasons: ["opens in 2.0h (+22 timing)", "lowest stated price free (+25 price)"],
+        drop: {
+          slug: "early-drop",
+          name: "Early Drop",
+          chain: "base",
+          contractAddress: null,
+          imageUrl: null,
+          sourceTypes: ["upcoming" as const],
+          featured: false,
+          stages: [],
+          nextStartMs: NOW + 2 * 3_600_000,
+          lowestPriceWei: 0n,
+          maxSupply: 3333,
+          totalSupply: null,
+        },
+      },
+    ];
+    const text = renderAlpha(scored, { timezone: "Africa/Lagos" });
+    assert.match(text, /score 82\/100/);
+    assert.match(text, /not guaranteed alpha/);
+    assert.match(text, /Africa\/Lagos/);
+    const keyboard = alphaKeyboard(scored);
+    assert.equal(keyboard[0]![0]!.callback_data, "alphamint:early-drop");
+    assert.equal(keyboard[0]![0]!.style, "primary");
+    assert.ok(parseCallback(keyboard[0]![1]!.callback_data));
+  });
+
+  it("formats times in the operator timezone, display only", () => {
+    // 2026-03-15T12:00:00Z is 13:00 in Lagos (UTC+1, no DST).
+    assert.match(formatInTimezone(Date.UTC(2026, 2, 15, 12, 0), "Africa/Lagos"), /13:00 Africa\/Lagos/);
+    assert.match(formatInTimezone(Date.UTC(2026, 2, 15, 12, 0), "UTC"), /12:00 UTC/);
+    assert.match(formatInTimezone(Date.UTC(2026, 2, 15, 12, 0), "Not/AZone"), /UTC \(bad INTERN_TIMEZONE\)/);
+  });
+
+  it("clamps progress bars instead of printing NaN", () => {
+    assert.match(progressBar(8, 10), /80%/);
+    assert.match(progressBar(99, 10), /100%/);
+    assert.doesNotMatch(progressBar(1, 0), /NaN/);
   });
 });
 

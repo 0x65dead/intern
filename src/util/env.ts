@@ -19,6 +19,7 @@ import fs from "fs";
 import path from "path";
 import dotenv from "dotenv";
 import { getAddress, parseEther } from "ethers";
+import { CHAINS } from "../core/chains";
 
 export function loadEnv(cwd: string = process.cwd()): void {
   const envPath = path.resolve(cwd, ".env");
@@ -101,6 +102,20 @@ export interface Defaults {
    * looking at the measured offset and can decide for themselves.
    */
   clockDriftLimitMs: number | null;
+  /**
+   * Display timezone for bot panels (IANA name). Optional in the type so older
+   * fixtures keep compiling; readDefaults always sets it. Display only — mint
+   * timing is epoch-based and never reads this.
+   */
+  timezone?: string;
+  /** Alpha Radar chain filter (chain keys). Empty/undefined means all chains. */
+  alphaChains?: string[];
+  /** Alpha Radar price filter in wei; null/undefined falls back to the price cap. */
+  alphaMaxPriceWei?: bigint | null;
+  /** Minimum Alpha Radar score (0–100) worth showing. */
+  alphaMinScore?: number;
+  /** How often an alpha scan is considered fresh, in minutes. */
+  alphaScanMinutes?: number;
 }
 
 function numberFrom(raw: string | undefined, fallback: number | null): number | null {
@@ -295,6 +310,66 @@ function idsFrom(raw: string | undefined): number[] {
     .filter((n) => Number.isInteger(n) && n > 0);
 }
 
+/**
+ * Display timezone. A typo here would show every stage time in the wrong zone
+ * while looking authoritative — the exact failure that makes an operator arm
+ * an hour late — so an unreadable zone is refused, not defaulted.
+ */
+function timezoneFrom(raw: string | undefined): string {
+  const value = raw?.trim();
+  if (value === undefined || value === "") return "Africa/Lagos";
+  try {
+    new Intl.DateTimeFormat("en-GB", { timeZone: value });
+  } catch {
+    throw new ConfigError(
+      `INTERN_TIMEZONE "${value}" is not an IANA timezone name (such as Africa/Lagos or UTC). ` +
+        `Remove the line to use Africa/Lagos.`,
+    );
+  }
+  return value;
+}
+
+/** Alpha Radar chains: known keys only, so a typo cannot silently filter to nothing. */
+function alphaChainsFrom(raw: string | undefined): string[] {
+  if (raw === undefined || raw.trim() === "") return [];
+  const known = new Set(CHAINS.map((c) => c.key));
+  const chains = raw
+    .split(/[\s,;]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  for (const chain of chains) {
+    if (!known.has(chain)) {
+      throw new ConfigError(
+        `ALPHA_CHAINS contains "${chain}", which is not a chain intern knows ` +
+          `(${[...known].join(", ")}). Remove it or fix the spelling.`,
+      );
+    }
+  }
+  return [...new Set(chains)];
+}
+
+function alphaMinScoreFrom(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return 0;
+  const text = raw.trim();
+  if (!/^\d+$/.test(text) || Number(text) > 100) {
+    throw new ConfigError(
+      "ALPHA_MIN_SCORE must be a whole number from 0 to 100. Remove the line to show every scored drop.",
+    );
+  }
+  return Number(text);
+}
+
+function alphaScanMinutesFrom(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return 15;
+  const text = raw.trim();
+  if (!/^\d+$/.test(text) || Number(text) < 1 || Number(text) > 1440) {
+    throw new ConfigError(
+      "ALPHA_SCAN_MINUTES must be a whole number of minutes from 1 to 1440.",
+    );
+  }
+  return Number(text);
+}
+
 export function readDefaults(env: NodeJS.ProcessEnv = process.env): Defaults {
   const apiKey = env.OPENSEA_API_KEY?.trim();
   const scoped = env.OPENSEA_SCOPED_TOKEN?.trim();
@@ -328,6 +403,11 @@ export function readDefaults(env: NodeJS.ProcessEnv = process.env): Defaults {
     // costs far more time than the polling interval saves.
     signaturePollMs: Math.max(100, Math.floor(numberFrom(env.SIGNATURE_POLL_MS, 250) ?? 250)),
     clockDriftLimitMs: driftLimitFrom(env.CLOCK_DRIFT_LIMIT_MS),
+    timezone: timezoneFrom(env.INTERN_TIMEZONE ?? env.TIMEZONE),
+    alphaChains: alphaChainsFrom(env.ALPHA_CHAINS),
+    alphaMaxPriceWei: weiFromEther("ALPHA_MAX_PRICE_ETH", env.ALPHA_MAX_PRICE_ETH),
+    alphaMinScore: alphaMinScoreFrom(env.ALPHA_MIN_SCORE),
+    alphaScanMinutes: alphaScanMinutesFrom(env.ALPHA_SCAN_MINUTES),
   };
 }
 
@@ -451,6 +531,19 @@ RECEIPT_TIMEOUT_MS=90000
 # somewhere else, such as a group you share with a second operator.
 # HEARTBEAT_MINUTES=30
 # HEARTBEAT_CHAT_ID=
+
+# ── Display & Alpha Radar ───────────────────────────────────────────────────
+# Timezone for bot panel times (IANA name). Display only; mint timing is
+# epoch-based. An unreadable zone is refused at startup.
+# INTERN_TIMEZONE=Africa/Lagos  (TIMEZONE is accepted as a fallback alias)
+#
+# Alpha Radar (intern alpha / /alpha): early discovery of upcoming OpenSea
+# drops with a transparent score. Signal only — not guaranteed alpha, and it
+# never spends: arming still needs your explicit confirm under your price cap.
+# ALPHA_CHAINS=base,ethereum
+# ALPHA_MAX_PRICE_ETH=0.05
+# ALPHA_MIN_SCORE=40
+# ALPHA_SCAN_MINUTES=15
 
 # ── Diagnostics ───────────────────────────────────────────────────────
 # Print a stack trace when the CLI fails, instead of just the message. The trace

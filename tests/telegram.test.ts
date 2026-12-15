@@ -178,6 +178,20 @@ describe("truncate keeps HTML sendable", () => {
     assert.match(text.slice(0, 46), /[\ud800-\udbff](?![\udc00-\udfff])/);
   });
 
+  it("closes an expandable blockquote left open at the cut", () => {
+    // Confirm/alpha cards put audit detail in <blockquote expandable>. A cut
+    // inside it must still emit </blockquote>, or Telegram rejects the panel.
+    const out = truncate(
+      `<blockquote expandable><b>Details</b>\n${"eligibility line\n".repeat(30)}</blockquote>`,
+      200,
+    );
+    assert.ok(out.length <= 200);
+    assert.ok(out.includes("</blockquote>"), `unbalanced blockquote: ${out}`);
+    const opens = (out.match(/<(?!\/)[a-z]/g) ?? []).length;
+    const closes = (out.match(/<\//g) ?? []).length;
+    assert.equal(opens, closes);
+  });
+
   it("truncates a realistic multi-wallet run summary without breaking a link", () => {
     const row = (i: number) =>
       `<b>W${i}</b> <a href="https://etherscan.io/tx/0x${"c".repeat(64)}">tx</a>\n`;
